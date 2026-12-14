@@ -53,3 +53,7 @@ See [AGENTS.md](AGENTS.md) for every command and the rules for coding agents tha
 ```
 python3 -m unittest discover -s tests
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).
