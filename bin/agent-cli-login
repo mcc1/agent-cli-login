@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""agent-cli-login: keep several Claude Code / Codex CLI accounts logged in on one machine.
+
+Each account is a CLI kind (claude or codex) plus its own config dir. You name the account and
+the shell command (alias) that runs the CLI with that account; the tool writes the aliases for
+you. Then it shows how long each login has left, backs up the credential file before every
+logout or login, checks after a login that the right account landed in the right dir, and keeps
+a long-lived `claude setup-token` token per account for headless runs.
+
+Why: a Claude subscription login has a hard end (the refresh token expires some weeks after
+login and cannot be renewed). After it the CLI is logged out until someone logs in again in a
+browser. Codex refreshes its own login, but a second account still needs its own dir.
+
+Usage:
+  agent-cli-login add NAME --kind claude|codex [--dir DIR] [--command CMD] [--label TEXT]
+                      [--expect-plan PLAN] [--after-login TEXT] [--no-rc] [--update]
+                                                   register an account, create its dir, write
+                                                   alias CMD (default NAME) and hook it into
+                                                   your shell rc once
+  agent-cli-login remove NAME                      forget the account and its alias (dir kept)
+  agent-cli-login accounts                         list accounts and their commands
+  agent-cli-login aliases [--print]                rewrite (or print) the alias file
+  agent-cli-login status [NAME...] [--json] [--live]  state, plan, hard end, days left
+  agent-cli-login check  [NAME...] [--warn-days N] exit 0 fine, 1 logged out, 2 ends within N days
+  agent-cli-login login   NAME [--browser]         browser login (terminal only)
+  agent-cli-login logout  NAME                     back up the credential file, then log out
+  agent-cli-login relogin NAME [--browser]         logout + login
+  agent-cli-login restore NAME [--from STAMP]      put a backed-up credential file back
+  agent-cli-login backups NAME                     list backups
+  agent-cli-login token   NAME [--forget]          claude: setup-token, stored (mode 600) for `run`
+  agent-cli-login token   NAME --access-token|--api-key
+                                                   codex: hidden prompt -> codex login --with-...
+  agent-cli-login run     NAME -- CMD [ARGS...]    run CMD with this account's dir (+ token)
+
+Without an accounts file there are two accounts, `claude` and `codex`: the plain CLIs in their
+default dirs. The first `add` writes the file with those two plus the new one.
+
+Files (override the dir with $AGENT_CLI_LOGIN_HOME):
+  ~/.config/agent-cli-login/accounts.json   accounts
+  ~/.config/agent-cli-login/aliases.sh      generated aliases, sourced from your shell rc
+  ~/.config/agent-cli-login/backups/        credential files saved before logout/login (600)
+  ~/.config/agent-cli-login/tokens/         setup-tokens (600)
+Token values are never printed; identities are shown as 8-char sha256 hashes.
+"""
+import argparse
+import base64
+import datetime as dt
+import getpass
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(os.environ.get("AGENT_CLI_LOGIN_HOME", HOME / ".config" / "agent-cli-login"))
+NOW = None  # tests may set a fixed datetime
+
+# What differs between the CLIs. A new kind = one more entry here plus its reader below.
+KINDS = {
+    "claude": {
+        "bin": "claude",
+        "env": "CLAUDE_CONFIG_DIR",
+        # No env var = default: ~/.claude plus the global config in ~/.claude.json.
+        # Setting CLAUDE_CONFIG_DIR=~/.claude would move that config to ~/.claude/.claude.json.
+        "default_dir": HOME / ".claude",
+        "cred_file": ".credentials.json",
+        "login": ["auth", "login"],
+        "logout": ["auth", "logout"],
+    },
+    "codex": {
+        "bin": "codex",
+        "env": "CODEX_HOME",
+        "default_dir": HOME / ".codex",
+        "cred_file": "auth.json",
+        "login": ["login", "--device-auth"],
+        "login_browser": ["login"],
+        "logout": ["logout"],
+    },
+}
+DEFAULT_ACCOUNTS = {
+    "claude": {"kind": "claude", "label": "Claude (default dir)"},
+    "codex": {"kind": "codex", "label": "Codex (default dir)"},
+}
+RC_MARK = "# agent-cli-login aliases"
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def now():
+    return NOW or dt.datetime.now(dt.timezone.utc)
+
+
+def stamp():
+    return now().astimezone().strftime("%Y%m%d-%H%M%S")
+
+
+def die(msg, code=1):
+    print(f"agent-cli-login: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def private_dir(path):
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+# ---------- accounts ----------
+
+def accounts_file():
+    return STATE / "accounts.json"
+
+
+def load_accounts():
+    f = accounts_file()
+    accounts = json.loads(f.read_text()) if f.is_file() else \
+        {k: dict(v) for k, v in DEFAULT_ACCOUNTS.items()}
+    for name, spec in accounts.items():
+        if spec.get("kind") not in KINDS:
+            die(f"account {name}: kind must be one of {', '.join(KINDS)}")
+    return accounts
+
+
+def save_accounts(accounts):
+    private_dir(STATE)
+    tmp = accounts_file().with_suffix(".tmp")
+    tmp.write_text(json.dumps(accounts, indent=2) + "\n")
+    tmp.replace(accounts_file())
+
+
+def account_dir(spec):
+    if spec.get("dir"):
+        return Path(os.path.expanduser(spec["dir"]))
+    return KINDS[spec["kind"]]["default_dir"]
+
+
+def is_default_dir(spec):
+    return account_dir(spec) == KINDS[spec["kind"]]["default_dir"]
+
+
+def account_env(spec):
+    kind = KINDS[spec["kind"]]
+    env = dict(os.environ)
+    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    env.pop(kind["env"], None)
+    if not is_default_dir(spec):
+        env[kind["env"]] = str(account_dir(spec))
+    return env
+
+
+def cli_bin(spec):
+    if spec.get("bin"):
+        return os.path.expanduser(spec["bin"])
+    name = KINDS[spec["kind"]]["bin"]
+    for cand in (shutil.which(name), str(HOME / ".local" / "bin" / name)):
+        if cand and os.access(cand, os.X_OK):
+            return cand
+    die(f"{name} CLI not found on PATH")
+
+
+def command_of(name, spec):
+    """Shell command for the account: its alias, or the plain CLI for a default-dir account."""
+    if spec.get("command"):
+        return spec["command"]
+    return KINDS[spec["kind"]]["bin"] if is_default_dir(spec) else name
+
+
+# ---------- aliases ----------
+
+def alias_lines(accounts):
+    lines = [f"{RC_MARK}: generated by `agent-cli-login aliases`; change with add/remove.",
+             "# Interactive shells only: scripts, services and agent tool shells do not see these."]
+    for name, spec in accounts.items():
+        cmd = command_of(name, spec)
+        kind = KINDS[spec["kind"]]
+        if is_default_dir(spec):
+            if cmd == kind["bin"]:
+                continue  # the plain CLI already is this account
+            value = f"env -u {kind['env']} {kind['bin']}"
+        else:
+            value = f"{kind['env']}={shlex.quote(str(account_dir(spec)))} {kind['bin']}"
+        label = f"  # {name}: {spec['label']}" if spec.get("label") else f"  # {name}"
+        lines.append(f"alias {cmd}={shlex.quote(value)}{label}")
+    return lines
+
+
+def write_aliases(accounts):
+    private_dir(STATE)
+    path = STATE / "aliases.sh"
+    path.write_text("\n".join(alias_lines(accounts)) + "\n")
+    return path
+
+
+def rc_file():
+    shell = os.path.basename(os.environ.get("SHELL", ""))
+    return HOME / (".zshrc" if shell == "zsh" else ".bashrc")
+
+
+def hook_rc(rc):
+    """Add one guarded `source` line to the shell rc (once). Backs the rc up first."""
+    alias_path = STATE / "aliases.sh"
+    text = rc.read_text() if rc.is_file() else ""
+    if RC_MARK in text:
+        return None
+    if rc.is_file():
+        shutil.copy2(rc, private_dir(STATE / "backups" / "rc") / f"{stamp()}-{rc.name}")
+    line = f'[ -f "{alias_path}" ] && . "{alias_path}"  {RC_MARK}\n'
+    with rc.open("a") as fh:
+        fh.write(("\n" if text and not text.endswith("\n") else "") + line)
+    return rc
+
+
+def cmd_add(args, accounts):
+    name = args.name
+    if not NAME_RE.match(name):
+        die("account names use letters, digits, '.', '_' and '-'")
+    if name in accounts and not args.update:
+        die(f"{name} exists; use --update to change it")
+    spec = dict(accounts.get(name, {}))
+    spec["kind"] = args.kind
+    for key, val in (("dir", args.dir), ("command", args.command), ("label", args.label),
+                     ("expect_plan", args.expect_plan), ("after_login", args.after_login)):
+        if val is not None:
+            spec[key] = val
+    if spec.get("dir"):
+        spec["dir"] = str(Path(os.path.expanduser(spec["dir"])).resolve())
+    cmd = command_of(name, spec)
+    if not NAME_RE.match(cmd):
+        die(f"command {cmd!r}: use letters, digits, '.', '_' and '-'")
+    for other, ospec in accounts.items():
+        if other == name:
+            continue
+        if command_of(other, ospec) == cmd:
+            die(f"command {cmd!r} is already used by account {other}")
+        if ospec["kind"] == spec["kind"] and account_dir(ospec) == account_dir(spec):
+            die(f"{account_dir(spec)} is already the dir of account {other}")
+    if cmd in KINDS and not (is_default_dir(spec) and cmd == KINDS[spec["kind"]]["bin"]):
+        print(f"NOTE: alias {cmd!r} hides the plain {cmd} CLI in interactive shells; "
+              "scripts and agents still get the plain one.")
+    if not is_default_dir(spec):
+        private_dir(account_dir(spec))
+    accounts[name] = spec
+    save_accounts(accounts)
+    path = write_aliases(accounts)
+    print(f"account {name}: {spec['kind']} in {account_dir(spec)}, command `{cmd}`")
+    print(f"aliases: {path}")
+    if not args.no_rc:
+        rc = hook_rc(Path(os.path.expanduser(args.rc)) if args.rc else rc_file())
+        if rc:
+            print(f"added one line to {rc} that sources the alias file "
+                  f"(backup in {STATE / 'backups' / 'rc'})")
+    print(f"open a new shell (or `. {path}`), then: agent-cli-login login {name}")
+    return 0
+
+
+def cmd_remove(args, accounts):
+    if args.name not in accounts:
+        die(f"unknown account {args.name!r}")
+    spec = accounts.pop(args.name)
+    save_accounts(accounts)
+    write_aliases(accounts)
+    print(f"removed {args.name}; its dir {account_dir(spec)} and backups are kept "
+          f"(delete them yourself if you want)")
+    return 0
+
+
+def cmd_aliases(args, accounts):
+    if args.print:
+        print("\n".join(alias_lines(accounts)))
+    else:
+        print(f"wrote {write_aliases(accounts)}")
+    return 0
+
+
+def cmd_accounts(args, accounts):
+    for name, spec in accounts.items():
+        where = "default dir" if is_default_dir(spec) else \
+            f"{KINDS[spec['kind']]['env']}={account_dir(spec)}"
+        print(f"{name:<16} {spec['kind']:<7} `{command_of(name, spec)}`  {where}  "
+              f"{spec.get('label', '')}")
+    return 0
+
+
+# ---------- reading credential files (no secret leaves this section) ----------
+
+def short_hash(value):
+    return hashlib.sha256(str(value).encode()).hexdigest()[:8] if value else "-"
+
+
+def jwt_claims(token):
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        return json.loads(base64.urlsafe_b64decode(part))
+    except Exception:
+        return {}
+
+
+def token_path(name):
+    return STATE / "tokens" / f"{name}.token"
+
+
+def read_claude(st, data):
+    oauth = data.get("claudeAiOauth") or {}
+    st["plan"] = oauth.get("subscriptionType")
+    st["identity"] = short_hash(oauth.get("accountUuid"))
+    st["org"] = short_hash(oauth.get("organizationUuid"))
+    end_ms = oauth.get("refreshTokenExpiresAt")
+    end = dt.datetime.fromtimestamp(end_ms / 1000, dt.timezone.utc) if end_ms else None
+    has_refresh = bool(oauth.get("refreshToken"))
+    if end:
+        st["hard_end"] = end.isoformat(timespec="minutes")
+        st["days_left"] = round((end - now()).total_seconds() / 86400, 1)
+    st["logged_in"] = has_refresh and (end is None or end > now())
+    if oauth.get("loginEnded"):
+        st["note"] = f"login ended: {oauth['loginEnded']}"
+    elif not has_refresh:
+        st["note"] = "no refresh token"
+    elif end and end <= now():
+        st["note"] = "hard end passed"
+
+
+def read_codex(st, data):
+    tokens = data.get("tokens") or {}
+    claims = jwt_claims(tokens.get("id_token", ""))
+    auth = claims.get("https://api.openai.com/auth") or {}
+    st["plan"] = auth.get("chatgpt_plan_type") or data.get("auth_mode")
+    st["identity"] = short_hash(claims.get("email") or claims.get("sub"))
+    st["org"] = short_hash(auth.get("chatgpt_account_id") or tokens.get("account_id"))
+    st["logged_in"] = bool(tokens.get("refresh_token") or data.get("OPENAI_API_KEY"))
+    notes = []
+    if auth.get("chatgpt_subscription_active_until"):
+        notes.append(f"subscription until {str(auth['chatgpt_subscription_active_until'])[:10]}")
+    if data.get("last_refresh"):
+        notes.append(f"last refresh {str(data['last_refresh'])[:16]}")
+    st["note"] = "; ".join(notes)
+
+
+READERS = {"claude": read_claude, "codex": read_codex}
+
+
+def read_state(name, spec):
+    """Login state of one account from its files only (fast, no network)."""
+    cred = account_dir(spec) / KINDS[spec["kind"]]["cred_file"]
+    st = {"account": name, "label": spec.get("label", ""), "kind": spec["kind"],
+          "command": command_of(name, spec), "dir": str(account_dir(spec)),
+          "logged_in": False, "plan": None, "hard_end": None, "days_left": None,
+          "identity": "-", "org": "-", "note": "", "token": None}
+    tp = token_path(name)
+    if tp.is_file():
+        saved = dt.datetime.fromtimestamp(tp.stat().st_mtime, dt.timezone.utc)
+        st["token"] = {"saved": saved.isoformat(timespec="minutes"),
+                       "age_days": (now() - saved).days}
+    if not cred.is_file():
+        st["note"] = "no credential file"
+        return st
+    try:
+        data = json.loads(cred.read_text())
+    except Exception as exc:
+        st["note"] = f"unreadable credential file ({exc.__class__.__name__})"
+        return st
+    READERS[spec["kind"]](st, data)
+    return st
+
+
+def cli_logged_in(spec):
+    """Ask the CLI itself (authoritative, may use the network). True/False/None."""
+    try:
+        if spec["kind"] == "claude":
+            out = subprocess.run([cli_bin(spec), "auth", "status"], env=account_env(spec),
+                                 capture_output=True, text=True, timeout=60).stdout
+            return bool(json.loads(out).get("loggedIn"))
+        res = subprocess.run([cli_bin(spec), "login", "status"], env=account_env(spec),
+                             capture_output=True, text=True, timeout=60)
+        return res.returncode == 0 and "logged in" in (res.stdout + res.stderr).lower()
+    except Exception:
+        return None
+
+
+# ---------- status / check ----------
+
+def pick(accounts, names):
+    for n in names:
+        if n not in accounts:
+            die(f"unknown account {n!r}; known: {', '.join(accounts)} "
+                f"(add one: agent-cli-login add NAME --kind claude|codex)")
+    return names or list(accounts)
+
+
+def fmt_row(st):
+    days = "-" if st["days_left"] is None else f"{st['days_left']:.1f}"
+    state = "OK" if st["logged_in"] else "LOGGED OUT"
+    tok = f" token:{st['token']['age_days']}d old" if st["token"] else ""
+    return (f"{st['account']:<16} {state:<10} {str(st['plan'] or '-'):<28} "
+            f"{(st['hard_end'] or '-')[:16]:<16} {days:>6}  id:{st['identity']} "
+            f"org:{st['org']}{tok}  {st['note']}")
+
+
+def warn_mismatches(rows, accounts):
+    seen = {}
+    for st in rows:
+        if st["identity"] == "-":
+            continue
+        key = (st["kind"], st["identity"])
+        if key in seen:
+            print(f"WARNING: {st['account']} and {seen[key]} are the same account "
+                  f"(id {st['identity']}); one of them was logged in with the wrong login.")
+        seen[key] = st["account"]
+    for st in rows:
+        want = accounts.get(st["account"], {}).get("expect_plan")
+        if want and st["logged_in"] and st["plan"] and st["plan"] != want:
+            print(f"WARNING: {st['account']} has plan {st['plan']!r}, expected {want!r}: "
+                  f"wrong account in {st['dir']}?")
+
+
+def cmd_status(args, accounts):
+    rows = [read_state(n, accounts[n]) for n in pick(accounts, args.accounts)]
+    if args.live:
+        for st in rows:
+            st["cli_logged_in"] = cli_logged_in(accounts[st["account"]])
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    print(f"{'account':<16} {'state':<10} {'plan':<28} {'hard end (UTC)':<16} {'days':>6}")
+    for st in rows:
+        print(fmt_row(st) + (f"  cli:{st['cli_logged_in']}" if "cli_logged_in" in st else ""))
+    warn_mismatches(rows, accounts)
+    return 0
+
+
+def cmd_check(args, accounts):
+    worst = 0
+    for name in pick(accounts, args.accounts):
+        st = read_state(name, accounts[name])
+        if not st["logged_in"]:
+            print(f"{name}: LOGGED OUT ({st['note']}) -> agent-cli-login relogin {name}")
+            worst = 1
+        elif st["days_left"] is not None and st["days_left"] < args.warn_days:
+            print(f"{name}: login ends {st['hard_end']} ({st['days_left']:.1f} days) "
+                  f"-> agent-cli-login relogin {name}")
+            worst = worst or 2
+    if worst == 0:
+        print("all logins OK")
+    return worst
+
+
+# ---------- login / logout / restore ----------
+
+def need_tty():
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        die("this step needs a browser login: run it yourself in a terminal, "
+            "not from an agent, a script or a timer")
+
+
+def backup(name, spec, tag):
+    src = account_dir(spec) / KINDS[spec["kind"]]["cred_file"]
+    if not src.is_file():
+        return None
+    private_dir(STATE)
+    dest = private_dir(STATE / "backups" / name) / f"{stamp()}-{tag}-{src.name}"
+    shutil.copy2(src, dest)
+    os.chmod(dest, 0o600)
+    return dest
+
+
+def list_backups(name):
+    d = STATE / "backups" / name
+    return sorted(d.glob("*")) if d.is_dir() else []
+
+
+def run_cli(spec, argv):
+    return subprocess.run([cli_bin(spec), *argv], env=account_env(spec)).returncode
+
+
+def do_logout(name, spec):
+    saved = backup(name, spec, "logout")
+    if saved:
+        print(f"backed up -> {saved}")
+    rc = run_cli(spec, KINDS[spec["kind"]]["logout"])
+    if rc != 0:
+        print(f"{name}: logout exited {rc} (continuing)")
+    return rc
+
+
+def do_login(name, spec, browser, take_backup=True):
+    need_tty()
+    kind = KINDS[spec["kind"]]
+    before = read_state(name, spec)
+    if take_backup:
+        saved = backup(name, spec, "login")
+        if saved:
+            print(f"backed up -> {saved}")
+    print(f"== login {name} into {account_dir(spec)}: sign in with the account meant for it.")
+    rc = run_cli(spec, kind.get("login_browser", kind["login"]) if browser else kind["login"])
+    accounts = load_accounts()
+    after = read_state(name, spec)
+    print(fmt_row(after))
+    warn_mismatches([after] + [read_state(n, s) for n, s in accounts.items() if n != name],
+                    accounts)
+    if after["identity"] != "-" and before["identity"] not in ("-", after["identity"]):
+        print(f"NOTE: {name} is now a different account than before "
+              f"(id {before['identity']} -> {after['identity']}). "
+              f"If that is wrong: agent-cli-login restore {name}")
+    if rc != 0 or not after["logged_in"]:
+        die(f"{name}: login did not complete (exit {rc}); backups: agent-cli-login backups {name}")
+    if spec.get("after_login"):
+        print(spec["after_login"])
+    if token_path(name).is_file():
+        print(f"Note: {name} also has a stored setup-token; `run` uses that token.")
+    return 0
+
+
+def cmd_login(args, accounts):
+    name = pick(accounts, [args.account])[0]
+    return do_login(name, accounts[name], args.browser)
+
+
+def cmd_logout(args, accounts):
+    name = pick(accounts, [args.account])[0]
+    return do_logout(name, accounts[name])
+
+
+def cmd_relogin(args, accounts):
+    name = pick(accounts, [args.account])[0]
+    need_tty()
+    do_logout(name, accounts[name])
+    return do_login(name, accounts[name], args.browser, take_backup=False)
+
+
+def cmd_backups(args, accounts):
+    name = pick(accounts, [args.account])[0]
+    files = list_backups(name)
+    print("\n".join(f.name for f in files) if files else f"no backups for {name}")
+    return 0
+
+
+def cmd_restore(args, accounts):
+    name = pick(accounts, [args.account])[0]
+    spec = accounts[name]
+    files = [f for f in list_backups(name) if f.name.endswith(KINDS[spec["kind"]]["cred_file"])]
+    if args.stamp:
+        files = [f for f in files if f.name.startswith(args.stamp)]
+    files = [f for f in files if "-pre-restore-" not in f.name] or files
+    if not files:
+        die(f"no matching backup for {name} (see: agent-cli-login backups {name})")
+    src = files[-1]
+    current = backup(name, spec, "pre-restore")
+    if current:
+        print(f"current file kept as {current}")
+    dest = account_dir(spec) / KINDS[spec["kind"]]["cred_file"]
+    private_dir(dest.parent)
+    shutil.copy2(src, dest)
+    os.chmod(dest, 0o600)
+    print(f"restored {src.name} -> {dest}")
+    print(fmt_row(read_state(name, spec)))
+    return 0
+
+
+# ---------- tokens / run ----------
+
+def codex_token_login(name, spec, mode):
+    need_tty()
+    flag = {"access-token": "--with-access-token", "api-key": "--with-api-key"}[mode]
+    value = getpass.getpass(f"Paste the {mode} for {name} (hidden, empty = cancel): ").strip()
+    if not value:
+        print("cancelled")
+        return 0
+    saved = backup(name, spec, "token")
+    if saved:
+        print(f"backed up -> {saved}")
+    res = subprocess.run([cli_bin(spec), "login", flag], input=value + "\n", text=True,
+                         env=account_env(spec))
+    st = read_state(name, spec)
+    print(fmt_row(st))
+    if res.returncode != 0 or not st["logged_in"]:
+        die(f"{name}: codex login {flag} failed (exit {res.returncode}); "
+            f"previous file: agent-cli-login restore {name}")
+    return 0
+
+
+def cmd_token(args, accounts):
+    name = pick(accounts, [args.account])[0]
+    spec = accounts[name]
+    if spec["kind"] == "codex":
+        if args.forget:
+            die("codex keeps the token in its own auth.json: use logout instead")
+        if not args.codex_mode:
+            die("codex: choose --access-token or --api-key (a ChatGPT login needs no token)")
+        return codex_token_login(name, spec, args.codex_mode)
+    if args.codex_mode:
+        die("--access-token / --api-key are for codex accounts")
+    tp = token_path(name)
+    if args.forget:
+        if not tp.is_file():
+            print(f"no stored token for {name}")
+            return 0
+        dest = private_dir(STATE / "backups" / name) / f"{stamp()}-forgotten-{tp.name}"
+        tp.rename(dest)
+        print(f"moved the token aside to {dest}; `run` now uses the normal login")
+        return 0
+    need_tty()
+    print(f"== claude setup-token for {name}: sign in with the account meant for "
+          f"{account_dir(spec)}. Copy the printed token, then paste it below.")
+    rc = run_cli(spec, ["setup-token"])
+    if rc != 0:
+        die(f"setup-token exited {rc}")
+    value = getpass.getpass("Paste the token (hidden, empty = do not store): ").strip()
+    if not value:
+        print("not stored")
+        return 0
+    if not value.startswith("sk-ant-"):
+        die("that does not look like a Claude token (sk-ant-...); not stored")
+    private_dir(STATE)
+    private_dir(tp.parent)
+    if tp.exists():
+        tp.rename(private_dir(STATE / "backups" / name) / f"{stamp()}-replaced-{tp.name}")
+    fd = os.open(tp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(value + "\n")
+    print(f"stored in {tp} (mode 600). Try: agent-cli-login run {name} -- claude -p 'reply OK'")
+    return 0
+
+
+def cmd_run(args, accounts):
+    name = pick(accounts, [args.account])[0]
+    spec = accounts[name]
+    cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
+    if not cmd:
+        die("usage: agent-cli-login run NAME -- CMD [ARGS...]")
+    env = account_env(spec)
+    if spec["kind"] == "claude" and token_path(name).is_file():
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token_path(name).read_text().strip()
+    os.execvpe(cmd[0], cmd, env)
+
+
+# ---------- main ----------
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="agent-cli-login",
+                                description="Keep several Claude Code / Codex CLI accounts "
+                                            "logged in on one machine.")
+    sub = p.add_subparsers(dest="cmd_name", required=True)
+
+    s = sub.add_parser("add", help="register an account and write its alias")
+    s.add_argument("name")
+    s.add_argument("--kind", required=True, choices=sorted(KINDS))
+    s.add_argument("--dir", help="config dir (default: the CLI's own default dir)")
+    s.add_argument("--command", help="shell alias for this account (default: NAME)")
+    s.add_argument("--label")
+    s.add_argument("--expect-plan", help="warn when the logged-in plan differs (e.g. team)")
+    s.add_argument("--after-login", help="reminder printed after each login of this account")
+    s.add_argument("--rc", help="shell rc to hook (default: ~/.zshrc for zsh, else ~/.bashrc)")
+    s.add_argument("--no-rc", action="store_true", help="do not touch the shell rc")
+    s.add_argument("--update", action="store_true", help="change an existing account")
+    s.set_defaults(func=cmd_add)
+    s = sub.add_parser("remove"); s.add_argument("name"); s.set_defaults(func=cmd_remove)
+    s = sub.add_parser("aliases"); s.add_argument("--print", action="store_true")
+    s.set_defaults(func=cmd_aliases)
+    sub.add_parser("accounts").set_defaults(func=cmd_accounts)
+
+    s = sub.add_parser("status"); s.add_argument("accounts", nargs="*")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--live", action="store_true", help="also ask each CLI (slower)")
+    s.set_defaults(func=cmd_status)
+    s = sub.add_parser("check"); s.add_argument("accounts", nargs="*")
+    s.add_argument("--warn-days", type=float, default=3.0); s.set_defaults(func=cmd_check)
+    for name, func in (("login", cmd_login), ("relogin", cmd_relogin)):
+        s = sub.add_parser(name); s.add_argument("account")
+        s.add_argument("--browser", action="store_true",
+                       help="codex: localhost browser callback instead of device login")
+        s.set_defaults(func=func)
+    s = sub.add_parser("logout"); s.add_argument("account"); s.set_defaults(func=cmd_logout)
+    s = sub.add_parser("backups"); s.add_argument("account"); s.set_defaults(func=cmd_backups)
+    s = sub.add_parser("restore"); s.add_argument("account")
+    s.add_argument("--from", dest="stamp"); s.set_defaults(func=cmd_restore)
+    s = sub.add_parser("token"); s.add_argument("account")
+    s.add_argument("--forget", action="store_true")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--access-token", dest="codex_mode", action="store_const",
+                   const="access-token", help="codex: log in with an access token")
+    g.add_argument("--api-key", dest="codex_mode", action="store_const", const="api-key",
+                   help="codex: log in with an API key (metered billing)")
+    s.set_defaults(func=cmd_token)
+    s = sub.add_parser("run"); s.add_argument("account")
+    s.add_argument("cmd", nargs=argparse.REMAINDER); s.set_defaults(func=cmd_run)
+
+    args = p.parse_args(argv)
+    return args.func(args, load_accounts())
+
+
+if __name__ == "__main__":
+    sys.exit(main())
